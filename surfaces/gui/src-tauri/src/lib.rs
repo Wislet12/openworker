@@ -118,6 +118,23 @@ fn server_log_file() -> Option<std::fs::File> {
     std::fs::File::create(&path).ok()
 }
 
+/// Desktop-shell diagnostics must survive a GUI launch with no attached console.
+/// Keep these separate from the sidecar log, which is replaced for every server launch.
+fn desktop_log(message: &str) {
+    use std::io::Write;
+
+    let dir = state_dir().join("logs");
+    if std::fs::create_dir_all(&dir).is_ok() {
+        if let Ok(mut file) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(dir.join("openworker-desktop.log"))
+        {
+            let _ = writeln!(file, "{message}");
+        }
+    }
+}
+
 fn read_keep_awake_pref() -> bool {
     std::fs::read_to_string(desktop_prefs_path())
         .ok()
@@ -620,7 +637,12 @@ pub fn run() {
         ])
         .setup(move |app| {
             // 1. Start the Python server sidecar on the chosen port (inherits our env).
-            let mut server_cmd = Command::new(server_bin());
+            let resolved_server_bin = server_bin();
+            desktop_log(&format!(
+                "OpenWorker desktop startup: sidecar={} port={port}",
+                resolved_server_bin.display()
+            ));
+            let mut server_cmd = Command::new(&resolved_server_bin);
             server_cmd
                 .args(["--host", "127.0.0.1", "--port", &port.to_string()])
                 // The sidecar self-exits if we die abruptly (dev-watcher restart, crash) —
@@ -661,7 +683,7 @@ pub fn run() {
             let child = match server_cmd.spawn() {
                 Ok(child) => Some(child),
                 Err(e) => {
-                    eprintln!("[coworker] failed to start server sidecar: {e}");
+                    desktop_log(&format!("failed to start server sidecar: {e}"));
                     None
                 }
             };
@@ -703,7 +725,10 @@ pub fn run() {
                     // jammed against the top edge.
                     .traffic_light_position(tauri::LogicalPosition::new(19.0, 24.0));
             }
-            let win = builder.build()?;
+            let win = builder.build().map_err(|e| {
+                desktop_log(&format!("failed to construct main webview window: {e}"));
+                e
+            })?;
 
             // Close-to-tray: hide instead of quitting so the sidecar keeps running.
             let w = win.clone();
