@@ -469,6 +469,12 @@ button.btn.danger { color: var(--accent); }
   from { transform: scaleY(.32); opacity: .55; }
   to { transform: scaleY(1); opacity: 1; }
 }
+/* Voice mode running: the composer's "Voice" chip goes accent so the app never LOOKS idle while
+   the microphone is open (§37 rev — hands-free has no held button to give that away). */
+.pill.chip.voice-mode-on,
+.pill.chip.voice-mode-on:hover {
+  color: var(--accent); border-color: var(--accent); background: var(--accent-soft);
+}
 /* Quiet text trigger — the send button stays the composer's only loud element. inline-flex keeps
    the chevron glued to the label (the old inline pill let it wrap onto its own line). */
 .pill {

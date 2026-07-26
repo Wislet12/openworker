@@ -9,6 +9,14 @@ rust-version = "1.77"
 name = "openworker_desktop_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
+[features]
+# Production switch, DO NOT REMOVE. Without it tauri's build script leaves cfg(dev) on: the
+# shell embeds no web assets and aims its window at the Vite devUrl, so a shipped build shows
+# ERR_CONNECTION_REFUSED on every launch (the 0.1.6 Windows desktop icon). `tauri build`
+# enables it; declaring it here also lets the build scripts pass it explicitly so a
+# cross-compiled `--target` build can never silently lose it.
+custom-protocol = ["tauri/custom-protocol"]
+
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 

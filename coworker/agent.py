@@ -81,6 +81,31 @@ to the user as live progress. Don't narrate trivial single-call follow-ups, don'
 the previous line, and never let narration replace your final answer."""
 
 
+_COMPOSIO_GUIDANCE = """\
+Connected external services: a Composio gateway is attached to this session, so \
+calendars, mail, chat, docs, storage, and CRM accounts the user has connected are \
+reachable — through the gateway, never through a service-specific tool and never by \
+asking the user to paste the data.
+- `mcp__composio__composio_list_services` — which services are connected.
+- `mcp__composio__composio_search_tools` {"query": "<what you want to do>"} — find the tool.
+- `mcp__composio__composio_describe_tool` {"tool": "<TOOL_SLUG>"} — its input schema.
+- `mcp__composio__composio_read` — read-only requests; runs unattended.
+- `mcp__composio_actions__composio_execute` — anything that creates, changes, sends, or \
+deletes data; the user approves it first.
+Search the gateway before concluding a service is out of reach."""
+
+# The gateway ships as two MCP servers, so its tools arrive named `mcp__composio__*`
+# and `mcp__composio_actions__*` (coworker/mcp/tools.py::tool_name).
+_COMPOSIO_TOOL_PREFIX = "mcp__composio"
+
+
+def _composio_guidance(tool_names: list[str]) -> str:
+    """The gateway block, only when this session actually carries the gateway."""
+    if any(name.startswith(_COMPOSIO_TOOL_PREFIX) for name in tool_names):
+        return _COMPOSIO_GUIDANCE
+    return ""
+
+
 def _enabled_connector_tools(secrets: SecretStore) -> tuple[set[str], set[str]]:
     connectors = {c["name"]: c for c in connector_list(secrets)}
     enabled_connectors = {
@@ -262,6 +287,13 @@ def build_engine(
     catalog = skill_catalog_text(skill_loader)
     if catalog:
         instructions = f"{instructions}\n\n{catalog}"
+
+    # A connected Composio lane is worth nothing if the model doesn't know the seven
+    # gateway tools are how it reaches a calendar or an inbox — it answers that the
+    # service is unavailable while holding the tools that reach it.
+    gateway = _composio_guidance(registry.names())
+    if gateway:
+        instructions = f"{instructions}\n\n{gateway}"
 
     # User-local risk overrides (mainly to relax MCP's conservative default). Empty store →
     # no-op; never written by persona loading (the no-self-grant rule).

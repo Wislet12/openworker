@@ -170,6 +170,13 @@ export function App() {
     reasoningRef.current = value;
     setReasoningStreamState(value);
   };
+  // The finished assistant turn, handed to the composer's voice mode to speak. Filled on
+  // assistant_message and published on turn_done (the point the answer is actually complete);
+  // the nonce makes two identical replies in a row two separate spoken turns. Voice mode reads
+  // this — it never intercepts the turn itself.
+  const [voiceReply, setVoiceReply] = useState<{ text: string; nonce: number } | null>(null);
+  const replyTextRef = useRef("");
+  const replyNonceRef = useRef(0);
   const [todo, setTodo] = useState<TodoItem[]>([]);
   const [sessions, setSessions] = useState<SessionInfo[]>([]);
   const [projects, setProjects] = useState<RecentWorkspace[]>([]);
@@ -565,6 +572,7 @@ export function App() {
           setRunning(true);
           setStreaming("");
           setReasoningStream("");
+          replyTextRef.current = "";
           // Background-delivered turns (channel message, self-wake, durable resume) have no local
           // send(), so the triggering message isn't in `items` yet — surface it. A connector message
           // carries a structured `source` (§3.1) → render the rich card; otherwise a plain user item.
@@ -596,6 +604,7 @@ export function App() {
           // The event's reasoning is authoritative (covers background-delivered turns);
           // the local buffer is the fallback for older servers.
           const reasoning = d.reasoning || reasoningRef.current;
+          if (d.text) replyTextRef.current = d.text;
           if (d.text || reasoning)
             setItems((p) => [
               ...p,
@@ -697,6 +706,11 @@ export function App() {
           break;
         case "turn_done":
           setRunning(false);
+          // Publish the completed answer for voice mode. Always published (even empty, e.g. an
+          // interrupted or tool-only turn) so a waiting loop re-arms instead of hanging.
+          replyNonceRef.current += 1;
+          setVoiceReply({ text: replyTextRef.current, nonce: replyNonceRef.current });
+          replyTextRef.current = "";
           refreshSessions();
           // Catch-all artifact refresh: files created via shell or on a brand-new session (whose
           // record only exists after the first save) appear once the turn completes.
@@ -1523,6 +1537,7 @@ export function App() {
               unattended={unattended}
               onUnattendedChange={agent !== "chat" ? toggleUnattended : undefined}
               prefill={composerPrefill}
+              voiceReply={voiceReply}
               resetKey={sessionId}
               placeholder={
                 agent === "code"

@@ -21,6 +21,7 @@ import {
   listenDictationDownloadProgress,
   markDictationTestPassed,
   pickFolder,
+  restartCompanion,
   setAutostart,
   setKeepAwake,
   startDictation,
@@ -29,12 +30,15 @@ import {
   type DictationDownloadProgress,
   type DictationStatus,
 } from "../tauri";
+import { useCompanionSpeech, useVoiceModePrefs } from "../voiceMode";
 import { useThemePref } from "../theme";
 import { Icon } from "./Icon";
 import { PanelHead } from "./IntegrationsView";
 import { ModelsTab } from "./ManageTabs";
 import { GalleryModal } from "./GalleryModal";
 import { PersonasTab } from "./PersonasTab";
+import { SelectMenu } from "./SelectMenu";
+import { Toggle } from "./Toggle";
 import { showPersonas } from "../flags";
 
 // Settings, restructured (Option 2) into a full-page surface that mirrors IntegrationsView's shell:
@@ -58,7 +62,9 @@ const BTN_BORDERED =
 const SET_TABS: { key: SetTab; label: string; icon: "sliders" | "code" | "mic" | "sparkle" }[] = [
   { key: "appearance", label: "General", icon: "sliders" },
   { key: "models", label: "Models", icon: "code" },
-  { key: "voice", label: "Voice input", icon: "mic" },
+  // Key stays "voice" — callers deep-link with it (openSettings("voice")). The section now
+  // covers both dictation (input) and voice mode (a spoken conversation), hence the label.
+  { key: "voice", label: "Voice", icon: "mic" },
   { key: "personas", label: "Personas", icon: "sparkle" },
 ];
 
@@ -118,7 +124,12 @@ export function SettingsView({
               </div>
             </section>
           ) : tab === "voice" ? (
-            <VoiceInputSection />
+            <>
+              <VoiceInputSection />
+              <div className="mt-8">
+                <VoiceModeSection />
+              </div>
+            </>
           ) : (
             <PersonasSection onOpenPersona={onOpenPersona} />
           )}
@@ -339,6 +350,117 @@ function VoiceInputSection() {
           </div>
 
           {error && <div role="alert" className="rounded-lg border border-red-200 bg-red-50 px-3 py-2.5 text-[12px] text-red-700">{error}</div>}
+        </div>
+      )}
+    </section>
+  );
+}
+
+// -- Voice mode: the hands-free loop's master switch, the Companion's speech capability, and
+// the voice it should use. Everything here degrades to an explanation: the Companion is a
+// separate install, so "not found" is a normal state, not an error.
+function VoiceModeSection() {
+  const [prefs, updatePrefs] = useVoiceModePrefs();
+  const { status, availability, voices, reason, checked, refresh } = useCompanionSpeech();
+  const [restarting, setRestarting] = useState(false);
+  const desktop = isTauri();
+
+  const restart = async () => {
+    setRestarting(true);
+    // The shell emits `companion-status` on success, which refreshes us; refresh anyway so a
+    // failed restart still re-reads the (unchanged) status instead of leaving a spinner.
+    await restartCompanion().catch(() => undefined);
+    setRestarting(false);
+    refresh();
+  };
+
+  const voiceOptions = [
+    { value: "", label: "Companion default", sub: "Whichever voice the Companion prefers" },
+    ...voices.map((v) => ({ value: v.id, label: v.label })),
+  ];
+
+  return (
+    <section>
+      <PanelHead
+        title="Voice mode"
+        sub="Have the conversation out loud: speak, and hear the reply. Speech is transcribed on this device; replies are spoken by the OpenWorker Companion."
+      />
+
+      {!desktop ? (
+        <div className={CARD + " p-4 text-[13px] text-muted"}>
+          Voice mode is available in the OpenWorker desktop app.
+        </div>
+      ) : (
+        <div className="space-y-4">
+          <div className={CARD + " p-4"}>
+            <div className="flex items-center gap-3">
+              <span className="min-w-0 flex-1">
+                <span className={FIELD_LABEL + " block"}>Hands-free voice mode</span>
+                <span className={FIELD_HELP + " block"}>
+                  Adds a <strong>Voice</strong> button to the composer. It never starts on its own — you
+                  begin each spoken conversation from there, and Esc ends it.
+                </span>
+              </span>
+              <Toggle
+                checked={prefs.enabled}
+                onChange={(next) => updatePrefs({ enabled: next })}
+                title="Offer voice mode in the composer"
+              />
+            </div>
+            {prefs.enabled && (
+              <div className={FIELD_HELP}>
+                While a reply is playing the microphone stays closed, so the coworker never hears
+                itself. Use <strong>Interrupt</strong> in the composer (or Esc) to take the floor back.
+              </div>
+            )}
+          </div>
+
+          <div className={CARD}>
+            <div className="p-4 flex items-center gap-3">
+              <Icon name="speaker" size={18} className={!reason && checked ? "text-green-600" : "text-muted"} />
+              <div className="min-w-0 flex-1">
+                <div className="text-[13.5px] font-medium">OpenWorker Companion</div>
+                <div className="text-[12px] text-muted mt-0.5" data-testid="companion-state">
+                  {!checked
+                    ? "Looking for the Companion…"
+                    : reason ||
+                      `Speech ready on port ${availability.ok ? availability.port : "?"} · ${voices.length} voice${voices.length === 1 ? "" : "s"}`}
+                </div>
+              </div>
+              {checked && !reason && (
+                <span className="text-[11.5px] px-2 py-1 rounded-full bg-green-50 text-green-700">● Ready</span>
+              )}
+              <button className={BTN_BORDERED} onClick={() => void restart()} disabled={restarting || !checked}>
+                {restarting ? "Restarting…" : "Restart"}
+              </button>
+            </div>
+            {checked && reason && (
+              <div className="border-t border-line bg-paper/50 px-4 py-3 text-[12px] text-muted">
+                Voice mode stays switched off until this is resolved. Dictation, typing and every
+                other part of the app are unaffected.
+                {status?.log_path && (
+                  <span className="block mt-1.5 text-[11px] text-faint break-all">
+                    Log: <span className="font-mono">{status.log_path}</span>
+                  </span>
+                )}
+              </div>
+            )}
+          </div>
+
+          {voices.length > 0 && (
+            <div className={CARD + " p-4"}>
+              <div className={FIELD_LABEL}>Voice</div>
+              <div className="mt-2.5">
+                <SelectMenu
+                  value={prefs.voice}
+                  options={voiceOptions}
+                  onChange={(next) => updatePrefs({ voice: next })}
+                  ariaLabel="Voice mode voice"
+                />
+              </div>
+              <div className={FIELD_HELP}>Used for every spoken reply on this device.</div>
+            </div>
+          )}
         </div>
       )}
     </section>

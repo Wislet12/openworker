@@ -314,6 +314,13 @@ class SessionManager:
                 engine.plan_approver = plan_approver
             if question_asker is not None:
                 engine.question_asker = question_asker
+            # A cached engine's registry was frozen at build time. Merge freshly
+            # prepared MCP callables in so a session that predates a server's
+            # registration — or one first built by a background path (self-wake,
+            # inbound message, durable resume, automation run) — still reaches it.
+            # Registration is by name, so this refreshes rather than duplicates.
+            if extra_tools:
+                engine.registry.register_all(extra_tools)
             return engine
 
         record = self.session_store.load(session_id)
@@ -779,7 +786,9 @@ class SessionManager:
     async def _durable_resume(self, item) -> None:
         if not getattr(item, "tool_call_id", None):
             return  # nothing to reconstruct (legacy item) — best-effort: leave it
-        engine = self.get_engine(item.session_id)
+        engine = self.get_engine(
+            item.session_id, extra_tools=await self.session_mcp_tools(item.session_id)
+        )
         if engine is None or not hasattr(engine, "resume"):
             return
         self.mark_running(item.session_id)
@@ -796,11 +805,12 @@ class SessionManager:
     ) -> list[Any]:
         """Connect enabled MCP servers (global + workspace) and return their tool callables.
 
-        Called from the async WS handler before `get_engine`; no-op if the engine is already
-        built (its MCP tools are attached). Servers that fail to connect are skipped.
+        Called from the async WS handler before `get_engine`. It runs for a cached engine
+        too: a server registered after that engine was built (JARVIS publishes the Composio
+        lanes once its runtime is ready, which can land after a session is already open)
+        would otherwise never reach the model, and `get_engine` merges what comes back.
+        Servers that fail to connect are skipped.
         """
-        if session_id in self._engines:
-            return []
         from ..connectors.descriptors import get_descriptor
         from ..connectors.tool_defs import (
             approval_for_tool,
@@ -875,6 +885,24 @@ class SessionManager:
                     )
             out.extend(callables)
         return out
+
+    async def session_mcp_tools(
+        self, session_id: str, *, workspace: Optional[str] = None, agent: str = "code"
+    ) -> list[Any]:
+        """`prepare_mcp_tools` for a background path (self-wake, inbound message,
+        durable resume, scheduled run). Those engines used to be built with no MCP
+        tools at all and then cached, which silently made the session tool-less for
+        every later turn — including the one the user opens in the UI. MCP must
+        never be the reason one of those turns fails, so this never raises."""
+        try:
+            return await self.prepare_mcp_tools(
+                session_id, workspace=workspace, agent=agent
+            )
+        except Exception:
+            logger.info(
+                "mcp tools unavailable for background session %s", session_id, exc_info=True
+            )
+            return []
 
     def list_mcp(self) -> list[dict[str, Any]]:
         """Servers from the global config + connection status (does not connect)."""
@@ -2357,12 +2385,19 @@ class SessionManager:
         for tool in task.name_allowed_tools():
             engine.permissions.allow_tool_for_session(tool)
 
-    def _build_task_engine(self, task, *, session_id: str) -> TurnEngine:
+    def _build_task_engine(
+        self, task, *, session_id: str, extra_tools: Optional[list[Any]] = None
+    ) -> TurnEngine:
         ag = get_agent(task.agent)
         Path(task.workspace).mkdir(parents=True, exist_ok=True)
         engine = build_engine(
             agent=ag,
             workspace=task.workspace,
+            # A scheduled run is a real session the user can reopen and continue,
+            # so it gets the same MCP surface a live session does. Without this,
+            # "check my calendar every morning" runs tool-less and then poisons
+            # the cached engine for the follow-up turn.
+            extra_tools=extra_tools,
             model=task.model or self.model,
             mode=Mode.INTERACTIVE,
             approver=self._scheduled_approver(task, session_id),
@@ -2493,7 +2528,9 @@ class SessionManager:
             if engine is not None:
                 engine.queue_steering(message, source)
             return
-        engine = self.get_engine(session_id)
+        engine = self.get_engine(
+            session_id, extra_tools=await self.session_mcp_tools(session_id)
+        )
         if engine is None:
             return
         self.mark_running(session_id)
@@ -2655,7 +2692,12 @@ class SessionManager:
         who = src.user_name or src.user_id or "?"
         chan = f"#{src.chat_name}" if src.chat_name else src.chat_id
         sid = uuid.uuid4().hex
-        engine = self.get_engine(sid, agent=self.personas.default_id())
+        persona = self.personas.default_id()
+        engine = self.get_engine(
+            sid,
+            agent=persona,
+            extra_tools=await self.session_mcp_tools(sid, agent=persona),
+        )
         if engine is None:
             self.unrouted.record(
                 src.target, who, event.text, reason="could not spawn mention session"
@@ -2736,7 +2778,13 @@ class SessionManager:
         # Each run is a real, persisted conversation thread: it runs the instructions under its
         # own session id, then saves the transcript. The user can reopen that session and ask a
         # follow-up — the scheduled agent is no longer fire-and-forget.
-        engine = self._build_task_engine(task, session_id=run.session_id)
+        engine = self._build_task_engine(
+            task,
+            session_id=run.session_id,
+            extra_tools=await self.session_mcp_tools(
+                run.session_id, workspace=task.workspace, agent=task.agent
+            ),
+        )
         # Register the live engine up-front: a parked approval persists the session
         # mid-run (durable suspend), and resolving from the Inbox must find this engine.
         self._engines[run.session_id] = engine

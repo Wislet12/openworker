@@ -89,6 +89,21 @@ describe("Composer voice input (§37)", () => {
     expect(document.querySelector(".voice-wave-bars")).toBeNull();
   });
 
+  it("silence says so, instead of the recording UI vanishing with an empty box", async () => {
+    render(<Composer {...props()} />);
+
+    fireEvent.click(await screen.findByLabelText("Start dictation"));
+    invoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "stop_dictation") return "   ";
+      if (cmd === "get_dictation_status") return READY;
+      return null;
+    });
+    fireEvent.click(await screen.findByLabelText("Stop dictation"));
+
+    expect((await screen.findByRole("alert")).textContent).toContain("No speech was detected");
+    expect((screen.getByPlaceholderText(/Ask the coworker/) as HTMLTextAreaElement).value).toBe("");
+  });
+
   it("a start failure surfaces the error and never wedges the mic", async () => {
     invoke.mockImplementation(async (cmd: string) => {
       if (cmd === "get_dictation_status") return READY;
