@@ -1,5 +1,6 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import {
+  cancelAutomationRun,
   createAutomation,
   deleteAutomation,
   getAutomation,
@@ -16,6 +17,31 @@ import { AutomationQuickstart } from "./AutomationQuickstart";
 
 // Shared utility strings (the §28 page shell — mirrors IntegrationsView's constants).
 const CARD = "rounded-xl2 border border-line bg-panel";
+const JARVIS_EMBEDDED = Boolean(
+  (globalThis as any).__JARVIS_OPENWORKER_EMBEDDED__,
+);
+
+function automationRunState(run: AutomationRun): string {
+  return (
+    run.state ||
+    ({ ok: "completed", error: "failed", skipped: "stopped" } as Record<
+      string,
+      string
+    >)[run.status] ||
+    run.status
+  );
+}
+
+function automationStateLabel(value?: string | null): string {
+  const state =
+    ({ ok: "completed", error: "failed", skipped: "stopped" } as Record<
+      string,
+      string
+    >)[value || ""] ||
+    value ||
+    "";
+  return state ? state[0].toUpperCase() + state.slice(1) : "";
+}
 
 // Parse a simple "min hour * * dow" cron back into the time + frequency the editor uses.
 // Falls back to 09:00 / daily for anything it doesn't recognize (e.g. agent-written crons).
@@ -186,7 +212,9 @@ export function ScheduledView({ onOpenRun, onRunNow, initialOpenId }: Props) {
               <div className="flex items-center gap-1.5 text-[12px] text-muted">
                 <Icon name="clock" size={13} className="text-faint shrink-0" />
                 {t.enabled ? t.schedule : "Paused"} · next {fmt(t.next_run)} · {t.run_count} run{t.run_count === 1 ? "" : "s"}
-                {t.last_status ? ` · last ${t.last_status}` : ""}
+                {t.last_status
+                  ? ` · last ${automationStateLabel(t.last_status)}`
+                  : ""}
               </div>
             </div>
           ))}
@@ -296,13 +324,15 @@ function TaskDetail({
   const [time, setTime] = useState("09:00");
   const [freq, setFreq] = useState("daily");
   const [saving, setSaving] = useState(false);
+  const [stoppingRun, setStoppingRun] = useState<string | null>(null);
 
   // The seen mark AS OF opening — the "new" pills compare against this frozen value
   // while mark-seen advances the stored one (badge clears; highlights survive).
   const [seenMark, setSeenMark] = useState<number | null>(null);
 
-  const refresh = () =>
-    getAutomation(id)
+  const refresh = useCallback(
+    () =>
+      getAutomation(id)
       .then((d) => {
         if (!d.task) {
           // Deleted (or a stale reopen target): "Loading…" forever is a trap —
@@ -314,7 +344,9 @@ function TaskDetail({
         setRuns(d.runs || []);
         setSeenMark((cur) => (cur === null ? d.task?.seen_runs_at ?? 0 : cur));
       })
-      .catch(() => {});
+      .catch(() => {}),
+    [id, onBack],
+  );
   useEffect(() => {
     setSeenMark(null);
     refresh();
@@ -323,7 +355,12 @@ function TaskDetail({
     markAutomationSeen(id)
       .then(() => announceAutomationsChanged())
       .catch(() => {});
-  }, [id]);
+  }, [id, refresh]);
+  useEffect(() => {
+    if (!JARVIS_EMBEDDED) return;
+    const timer = window.setInterval(refresh, 2_000);
+    return () => window.clearInterval(timer);
+  }, [refresh]);
 
   if (!task)
     return (
@@ -473,7 +510,11 @@ function TaskDetail({
           Each run is a live conversation — open one to see what the agent did and ask a follow-up.
         </div>
         {runs.length === 0 && <div className="dim">No runs yet.</div>}
-        {runs.map((r) => (
+        {runs.map((r) => {
+          const state = automationRunState(r);
+          const active =
+            state === "queued" || state === "running" || state === "stopping";
+          return (
           <div
             className="sched-run open"
             key={r.run_id}
@@ -491,17 +532,45 @@ function TaskDetail({
                 {seenMark !== null && r.started_at > seenMark && (
                   <span className="run-new-pill" data-testid="run-new">new</span>
                 )}
-                {fmt(r.started_at)} · <span className={"run-" + r.status}>{r.status}</span> · {r.trigger}
+                {fmt(r.started_at)} ·{" "}
+                <span className={"run-" + state}>
+                  {automationStateLabel(state)}
+                </span>{" "}
+                · {r.trigger}
                 {r.artifacts.length > 0 && <span className="dim"> · {r.artifacts.length} file(s)</span>}
               </span>
-              <span className="sched-run-go" aria-hidden>
-                Open ›
+              <span className="sched-run-actions">
+                {JARVIS_EMBEDDED && active ? (
+                  <button
+                    type="button"
+                    className="btn sm danger-btn sched-run-stop"
+                    disabled={state === "stopping" || stoppingRun === r.run_id}
+                    onClick={async (event) => {
+                      event.stopPropagation();
+                      setStoppingRun(r.run_id);
+                      try {
+                        await cancelAutomationRun(id, r.run_id);
+                        await refresh();
+                      } finally {
+                        setStoppingRun(null);
+                      }
+                    }}
+                  >
+                    {state === "stopping" || stoppingRun === r.run_id
+                      ? "Stopping…"
+                      : "Stop"}
+                  </button>
+                ) : null}
+                <span className="sched-run-go" aria-hidden>
+                  Open ›
+                </span>
               </span>
             </div>
             {r.result_text && <div className="sched-run-peek">{r.result_text}</div>}
             {r.error && <div className="mcp-error">{r.error}</div>}
           </div>
-        ))}
+          );
+        })}
       </div>
     </Shell>
   );

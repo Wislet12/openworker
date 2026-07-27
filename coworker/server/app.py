@@ -1319,6 +1319,10 @@ def create_app(manager: SessionManager) -> FastAPI:
     def automations_list() -> dict[str, Any]:
         return manager.list_automations()
 
+    @app.get("/v1/automation-runs/active")
+    def automation_runs_active() -> dict[str, Any]:
+        return manager.active_automation_runs()
+
     @app.post("/v1/automations")
     def automations_create(body: dict) -> dict[str, Any]:
         return manager.create_automation(body or {})
@@ -1340,9 +1344,17 @@ def create_app(manager: SessionManager) -> FastAPI:
         return manager.mark_automation_seen(task_id)
 
     @app.post("/v1/automations/{task_id}/run")
-    def automation_run(task_id: str) -> dict[str, Any]:
-        # Prepare a live manual run; the GUI opens the returned session and drives it.
+    async def automation_run(task_id: str) -> dict[str, Any]:
+        if manager.jarvis_managed:
+            # The embedded JARVIS surface may disappear at any moment. Start
+            # and own the run here so iframe lifecycle cannot affect execution.
+            return await manager.start_manual_run(task_id)
+        # Standalone OpenWorker keeps the original live-view-driven contract.
         return manager.prepare_manual_run(task_id)
+
+    @app.post("/v1/automations/{task_id}/runs/{run_id}/cancel")
+    async def automation_run_cancel(task_id: str, run_id: str) -> dict[str, Any]:
+        return await manager.cancel_automation_run(task_id, run_id)
 
     @app.post("/v1/automations/{task_id}/runs/{run_id}/finalize")
     def automation_run_finalize(task_id: str, run_id: str) -> dict[str, Any]:
@@ -1574,6 +1586,10 @@ def create_app(manager: SessionManager) -> FastAPI:
                     "agent": getattr(engine, "agent_name", "code"),
                     "model": engine.model,
                     "mode": engine.permissions.mode.value,
+                    "running": manager.is_running(session_id)
+                    or manager.automation_session_state(session_id)
+                    in {"queued", "running", "stopping"},
+                    "run_state": manager.automation_session_state(session_id),
                     "workspace": (
                         str(getattr(engine, "executor").cwd)
                         if getattr(engine, "executor", None)

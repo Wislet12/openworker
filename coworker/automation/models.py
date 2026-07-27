@@ -220,7 +220,7 @@ class TaskRun:
     run_id: str = field(default_factory=lambda: "run-" + uuid.uuid4().hex[:10])
     started_at: float = field(default_factory=_now)
     finished_at: Optional[float] = None
-    status: str = "running"  # running | ok | error | skipped
+    status: str = "running"  # queued | running | ok | error | skipped | stopping | stopped
     result_text: Optional[str] = None
     artifacts: list[str] = field(default_factory=list)
     error: Optional[str] = None
@@ -233,6 +233,20 @@ class TaskRun:
 
     def to_dict(self) -> dict:
         return self.__dict__.copy()
+
+    def public(self) -> dict:
+        """API shape with a stable, reader-facing lifecycle state.
+
+        The persisted ``status`` values stay backward compatible with existing
+        OpenWorker history (``ok`` / ``error``), while ``state`` gives every UI
+        a truthful lifecycle vocabulary.
+        """
+        state = {
+            "ok": "completed",
+            "error": "failed",
+            "skipped": "stopped",
+        }.get(self.status, self.status)
+        return {**self.to_dict(), "state": state}
 
     @classmethod
     def from_dict(cls, d: dict) -> "TaskRun":

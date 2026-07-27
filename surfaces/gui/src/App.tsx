@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState, type PointerEvent } from "rea
 import {
   announceInboxUnlock,
   finalizeAutomationRun,
+  getActiveAutomationRuns,
   getArtifacts,
   getHealth,
   getRecentWorkspaces,
@@ -54,6 +55,10 @@ import { InboxView } from "./components/InboxView";
 import { ApprovalCard } from "./components/ApprovalCard";
 import { DirectoryRequestCard } from "./components/DirectoryRequestCard";
 import { PlanCard } from "./components/PlanCard";
+
+const JARVIS_EMBEDDED = Boolean(
+  (globalThis as any).__JARVIS_OPENWORKER_EMBEDDED__,
+);
 
 const newId = () =>
   (crypto as any).randomUUID ? crypto.randomUUID().slice(0, 12) : Math.random().toString(36).slice(2, 14);
@@ -380,6 +385,40 @@ export function App() {
   // conversation (restores its folder + agent + transcript), else the most recent project
   // folder. Only a true first run (nothing to resume) falls through to the folder gate.
   const resumeLastOrGate = async () => {
+    if (JARVIS_EMBEDDED) {
+      try {
+        const [active] = await getActiveAutomationRuns();
+        if (active?.session_id) {
+          setResumedExisting(true);
+          setRunContext({
+            id: active.task_id,
+            title: active.task_title || "Automation",
+          });
+          if (active.agent) setAgent(active.agent);
+          if (active.workspace) {
+            setWorkspace(active.workspace);
+            setBranch(null);
+          }
+          setRunning(
+            active.state === "queued" ||
+              active.state === "running" ||
+              active.state === "stopping",
+          );
+          try {
+            setItems(
+              itemsFromMessages(await getSessionMessages(active.session_id)),
+            );
+          } catch {
+            setItems([]);
+          }
+          setSessionId(active.session_id);
+          setShowGate(false);
+          return;
+        }
+      } catch {
+        // Older/non-managed runtimes simply continue through normal restore.
+      }
+    }
     let loadedSessions: SessionInfo[] = [];
     try {
       loadedSessions = (await getSessions()).filter((s) => s.session_id && !s.session_id.startsWith("__"));
@@ -565,6 +604,19 @@ export function App() {
           setConnected(true);
           if (d.model) setModel(d.model);
           if (d.mode) setMode(d.mode);
+          if (typeof d.running === "boolean") setRunning(d.running);
+          if (
+            JARVIS_EMBEDDED &&
+            sessionId.startsWith("__run__") &&
+            d.running !== true
+          ) {
+            // A managed run may have completed between the initial history
+            // fetch and this reconnect. Re-read the durable transcript so the
+            // returned view never looks empty or stale.
+            getSessionMessages(sessionId)
+              .then((messages) => setItems(itemsFromMessages(messages)))
+              .catch(() => {});
+          }
           // Cowork: adopt the server-provisioned scratch dir (only when we don't already have one).
           if (d.workspace) setWorkspace((cur) => cur || d.workspace);
           break;
@@ -1084,6 +1136,13 @@ export function App() {
   const runTaskNow = async (taskId: string, title?: string) => {
     const r = await runAutomation(taskId);
     if (!r || !r.ok) return;
+    if (JARVIS_EMBEDDED && r.managed) {
+      openRunSession(r.session_id, r.workspace, r.agent, {
+        id: taskId,
+        title: title || "",
+      });
+      return;
+    }
     pendingPromptRef.current = r.prompt;
     activeRunRef.current = { taskId, runId: r.run_id, sessionId: r.session_id };
     openRunSession(r.session_id, r.workspace, r.agent, { id: taskId, title: title || "" });
