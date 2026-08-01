@@ -1,8 +1,15 @@
 .venv/
+.venv-*/
 __pycache__/
 *.pyc
 .pytest_cache/
+.mypy_cache/
+.ruff_cache/
 *.egg-info/
+node_modules/
+target/
+.toolchain/
 build/
 dist/
 .coverage
+.DS_Store

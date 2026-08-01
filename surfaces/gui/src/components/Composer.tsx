@@ -14,6 +14,7 @@ import {
   stopDictation,
   type DictationStatus,
 } from "../tauri";
+import { useVoiceMode, useVoiceModePrefs, type VoiceModeState, type VoiceReply } from "../voiceMode";
 
 // Plan + Custom hidden for this release (owner ask 2026-07-22): Plan's approval flow isn't
 // polished enough to ship, and Custom (config.toml auto-allow rules) is a power-user mode
@@ -73,6 +74,9 @@ interface Props {
   // Push text + attachments into the composer (e.g. a start-panel task card). The `nonce` makes
   // repeated identical prefills re-apply; the user can still edit before sending.
   prefill?: { text: string; attachments?: Attachment[]; nonce: number };
+  // The assistant turn that just finished, for voice mode to speak. The `nonce` changes per turn
+  // so an identical reply twice in a row is still spoken twice. Absent = no voice mode loop.
+  voiceReply?: VoiceReply | null;
   // Changes when the active conversation changes; clears any unsent draft.
   resetKey?: string;
   // Surface-specific hint shown in the empty textarea.
@@ -196,6 +200,32 @@ export function Composer(props: Props) {
   const voiceReady = !!dictation?.supported && !!dictation?.model_verified && !!dictation?.test_passed;
   const recordingTime = `${Math.floor(recordingSeconds / 60)}:${String(recordingSeconds % 60).padStart(2, "0")}`;
 
+  // Voice mode (hands-free): the SAME local dictation for input and the SAME onSend for the turn —
+  // it only adds end-of-utterance detection and a spoken reply. Push-to-talk above is unchanged.
+  const [voicePrefs] = useVoiceModePrefs();
+  const voiceMode = useVoiceMode({
+    enabled: voicePrefs.enabled,
+    dictationReady: voiceReady,
+    voice: voicePrefs.voice,
+    reply: props.voiceReply,
+    onSubmit: (spoken) => props.onSend(spoken),
+  });
+  const voiceModeOffered = isTauri() && voicePrefs.enabled;
+
+  const toggleVoiceMode = () => {
+    if (voiceMode.active) {
+      voiceMode.stop();
+      return;
+    }
+    // Blocked (setup unfinished, or no Companion) → send the user somewhere that explains it,
+    // never a button that silently does nothing.
+    if (voiceMode.blockedReason) {
+      props.onConfigureVoiceInput?.();
+      return;
+    }
+    voiceMode.start();
+  };
+
   // Attach-time PDF thresholds (Settings → Token savings): a PDF over the user's page or
   // size limit is REJECTED with a visible notice — never attached, never silently dropped.
   // The rationale is token cost: a big PDF re-rides every turn of the conversation.
@@ -257,6 +287,7 @@ export function Composer(props: Props) {
   const submit = () => {
     const t = text.trim();
     if ((!t && attachments.length === 0) || props.running || dictation?.recording || dictationBusy) return;
+    if (voiceMode.listening) return; // the mic is open — finish the spoken turn first
     // No model connected: keep the draft (don't drop it) and send the user to setup instead.
     if (needsModel) {
       props.onConnectModel?.();
@@ -295,6 +326,10 @@ export function Composer(props: Props) {
         if (transcript === null) throw new Error("Could not transcribe your recording.");
         if (transcript.trim()) {
           setText((draft) => (draft.trim() ? `${draft.trimEnd()} ${transcript.trim()}` : transcript.trim()));
+        } else {
+          // Silence used to end with the recording UI just vanishing and nothing in the box —
+          // indistinguishable from a dropped transcript. Say so.
+          setDictationError("No speech was detected. Try again and speak a little longer.");
         }
         setDictation(await getDictationStatus());
         textareaRef.current?.focus();
@@ -342,6 +377,23 @@ export function Composer(props: Props) {
       {dictationError && (
         <div className="max-w-3xl mx-auto mb-2 px-1 text-[12px] text-red-600" role="alert">
           {dictationError}
+        </div>
+      )}
+
+      {voiceMode.error && (
+        <div className="max-w-3xl mx-auto mb-2 px-1 text-[12px] text-red-600" role="alert">
+          {voiceMode.error}{" "}
+          <button className="underline opacity-70 hover:opacity-100" onClick={voiceMode.dismissError}>
+            Dismiss
+          </button>
+        </div>
+      )}
+      {!voiceMode.error && voiceMode.notice && (
+        <div className="max-w-3xl mx-auto mb-2 px-1 text-[12px] text-muted" data-testid="voice-mode-notice">
+          {voiceMode.notice}{" "}
+          <button className="underline opacity-70 hover:opacity-100" onClick={voiceMode.dismissError}>
+            Dismiss
+          </button>
         </div>
       )}
 
@@ -449,6 +501,8 @@ export function Composer(props: Props) {
               </span>
               <span className="text-[12px] text-muted tabular-nums">{recordingTime}</span>
             </div>
+          ) : voiceMode.active ? (
+            <VoiceModeStrip voice={voiceMode} />
           ) : props.workspace !== undefined ? (
             <ModeMenu
               mode={props.mode}
@@ -488,8 +542,34 @@ export function Composer(props: Props) {
             </button>
           ))}
 
+          {/* voice mode — a hands-free CONVERSATION (listen → answer → speak → listen), so it sits
+              next to the mic but reads as its own thing: a labelled pill, not a second mic. */}
+          {voiceModeOffered && !dictation?.recording && (
+            <button
+              className={
+                "pill chip shrink-0" +
+                (voiceMode.active ? " voice-mode-on" : "") +
+                (!voiceMode.active && voiceMode.blockedReason ? " opacity-40" : "")
+              }
+              data-testid="voice-mode-toggle"
+              onClick={toggleVoiceMode}
+              disabled={!!dictationBusy}
+              title={
+                voiceMode.active
+                  ? "Stop voice mode (Esc)"
+                  : voiceMode.blockedReason || "Start voice mode — talk, and hear the reply"
+              }
+              aria-pressed={voiceMode.active}
+              aria-label={voiceMode.active ? "Stop voice mode" : "Start voice mode"}
+              aria-disabled={!voiceMode.active && !!voiceMode.blockedReason}
+            >
+              <Icon name={voiceMode.active ? "stop" : "speaker"} size={14} />
+              <span className="pill-label">Voice</span>
+            </button>
+          )}
+
           {/* mic — immediately before send (owner call, DMG #28 walkthrough) */}
-          {isTauri() && (
+          {isTauri() && !voiceMode.active && (
             <button
               className={
                 iconBtn +
@@ -523,12 +603,12 @@ export function Composer(props: Props) {
             <button
               className={
                 "w-7 h-7 rounded-full grid place-items-center shrink-0 transition-colors " +
-                (hasContent && props.connected && !dictation?.recording && !dictationBusy
+                (hasContent && props.connected && !dictation?.recording && !dictationBusy && !voiceMode.listening
                   ? "bg-accent text-white hover:brightness-105"
                   : "bg-paper border border-line text-faint")
               }
               onClick={submit}
-              disabled={!props.connected || !!dictation?.recording || !!dictationBusy}
+              disabled={!props.connected || !!dictation?.recording || !!dictationBusy || voiceMode.listening}
               title={needsModel ? "Connect a model to send" : undefined}
               aria-label="Send"
             >
@@ -540,8 +620,48 @@ export function Composer(props: Props) {
         </div>
       </div>
       <span className="sr-only" role="status" aria-live="polite">
-        {dictation?.recording ? `Listening, ${recordingTime}` : dictationBusy || ""}
+        {dictation?.recording
+          ? `Listening, ${recordingTime}`
+          : dictationBusy || voiceMode.statusLabel || voiceMode.notice || ""}
       </span>
+    </div>
+  );
+}
+
+// Voice mode's in-composer state readout, in the slot the push-to-talk waveform uses: a live
+// input meter while listening, then the two quiet phases the user can't otherwise see. Speaking
+// carries its own barge-in button — the fastest way to take the floor back.
+function VoiceModeStrip({ voice }: { voice: VoiceModeState }) {
+  const elapsed = `${Math.floor(voice.seconds / 60)}:${String(voice.seconds % 60).padStart(2, "0")}`;
+  return (
+    <div className="voice-wave-row flex-1 flex items-center gap-2 ml-1" data-testid="voice-mode-strip">
+      {voice.phase === "listening" ? (
+        <>
+          <span className="voice-wave-bars" aria-hidden="true">
+            {Array.from({ length: 14 }, (_, index) => {
+              const level = voice.levels[voice.levels.length - 14 + index] ?? 0;
+              return <i key={index} style={{ height: Math.round(4 + level * 24) }} />;
+            })}
+          </span>
+          <span className="text-[12px] text-accent">Listening…</span>
+          <span className="text-[12px] text-muted tabular-nums">{elapsed}</span>
+        </>
+      ) : voice.phase === "thinking" ? (
+        <span className="text-[12px] text-muted">Thinking…</span>
+      ) : (
+        <>
+          <span className="text-[12px] text-accent">Speaking…</span>
+          <button
+            className="text-[12px] text-muted hover:text-ink px-1.5 py-0.5 rounded-md hover:bg-paper"
+            data-testid="voice-mode-bargein"
+            onClick={voice.bargeIn}
+            title="Stop the reply and talk"
+          >
+            Interrupt
+          </button>
+        </>
+      )}
+      <span className="voice-wave-line" aria-hidden="true" />
     </div>
   );
 }

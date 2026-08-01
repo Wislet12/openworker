@@ -36,6 +36,11 @@ class MCPManager:
     def __init__(self, secrets: Any = None) -> None:
         self._conns: dict[str, _Conn] = {}
         self._tasks: dict[str, asyncio.Task] = {}
+        # The definition each live connection was built from, kept past `aclose()`
+        # so a call on a dropped connection can re-dial instead of dying. An
+        # engine's MCP callables are bound at build time and live as long as the
+        # session does, while `/v1/mcp/reload` clears connections underneath them.
+        self._defs: dict[str, MCPServerDef] = {}
         self._lock = asyncio.Lock()
         # SecretStore for OAuth servers' token persistence (mcp/oauth.py); lazy default
         # so library/CLI construction without secrets keeps working.
@@ -52,7 +57,21 @@ class MCPManager:
         async with self._lock:
             existing = self._conns.get(server.name)
             if existing is not None:
-                return existing
+                # A re-registered server (new loopback port / rotated bearer token)
+                # must not keep answering from a connection built for the old one.
+                previous = self._defs.get(server.name)
+                if previous is None or _same_endpoint(previous, server):
+                    self._defs[server.name] = server
+                    return existing
+                existing.shutdown.set()
+                self._conns.pop(server.name, None)
+                task = self._tasks.pop(server.name, None)
+                if task is not None:
+                    try:
+                        await asyncio.wait_for(asyncio.shield(task), timeout=5)
+                    except (asyncio.TimeoutError, Exception):
+                        task.cancel()
+            self._defs[server.name] = server
             ready: asyncio.Future = asyncio.get_running_loop().create_future()
             self._tasks[server.name] = asyncio.create_task(
                 self._serve(server, ready, interactive=interactive)
@@ -69,7 +88,14 @@ class MCPManager:
     ) -> Any:
         conn = self._conns.get(name)
         if conn is None:
-            raise RuntimeError(f"MCP server not connected: {name}")
+            # `/v1/mcp/reload` (and any transport drop) clears connections while
+            # every engine keeps its already-built callables. Re-dial from the
+            # remembered definition rather than failing the tool for the life of
+            # the session; only a server we have never connected is a hard error.
+            server = self._defs.get(name)
+            if server is None:
+                raise RuntimeError(f"MCP server not connected: {name}")
+            conn = await self.ensure(server)
         result = await conn.session.call_tool(tool, arguments or {})
         return _result_payload(result)
 
@@ -138,6 +164,17 @@ class MCPManager:
         finally:
             self._conns.pop(server.name, None)
             self._tasks.pop(server.name, None)
+
+
+def _same_endpoint(left: MCPServerDef, right: MCPServerDef) -> bool:
+    """Whether two definitions would dial the same place with the same credentials."""
+    return (
+        left.transport == right.transport
+        and left.url == right.url
+        and left.headers == right.headers
+        and left.command == right.command
+        and left.args == right.args
+    )
 
 
 def _result_payload(result: Any) -> Any:

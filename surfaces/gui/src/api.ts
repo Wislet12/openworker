@@ -1328,6 +1328,7 @@ export interface AutomationRun {
   started_at: number;
   finished_at: number | null;
   status: string;
+  state?: "queued" | "running" | "completed" | "failed" | "stopping" | "stopped";
   result_text: string | null;
   artifacts: string[];
   error: string | null;
@@ -1428,11 +1429,28 @@ export interface PreparedRun {
   workspace: string;
   agent: string;
   prompt: string;
+  managed?: boolean;
+  run?: AutomationRun;
 }
 
 /** Prepare a live manual run: returns the session to open + the opening prompt to send. */
 export async function runAutomation(id: string): Promise<PreparedRun> {
   const res = await fetch(`${httpBase()}/v1/automations/${encodeURIComponent(id)}/run`, { method: "POST" });
+  return res.json();
+}
+
+export async function getActiveAutomationRuns(): Promise<
+  Array<AutomationRun & { task_title: string; workspace: string; agent: string }>
+> {
+  const res = await fetch(`${httpBase()}/v1/automation-runs/active`);
+  return (await res.json()).runs ?? [];
+}
+
+export async function cancelAutomationRun(id: string, runId: string) {
+  const res = await fetch(
+    `${httpBase()}/v1/automations/${encodeURIComponent(id)}/runs/${encodeURIComponent(runId)}/cancel`,
+    { method: "POST" },
+  );
   return res.json();
 }
 

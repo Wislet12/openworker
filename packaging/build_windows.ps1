@@ -98,7 +98,10 @@ if ($env:TAURI_SIGNING_PRIVATE_KEY) {
 }
 Push-Location $Gui
 try {
-    & npm run tauri build -- --bundles $Bundles @UpdaterArgs
+    # `--features custom-protocol` is what turns cfg(dev) off. `tauri build` normally adds it
+    # itself, but a build that loses it produces a shell with no bundled web assets whose
+    # window points at the Vite devUrl — installed, it opens on ERR_CONNECTION_REFUSED.
+    & npm run tauri build -- --bundles $Bundles --features custom-protocol @UpdaterArgs
     if ($LASTEXITCODE -ne 0) { throw "tauri build failed (exit $LASTEXITCODE)" }
 }
 finally {

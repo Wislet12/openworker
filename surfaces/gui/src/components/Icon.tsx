@@ -40,6 +40,7 @@ export type IconName =
   | "image"
   | "table"
   | "mic"
+  | "speaker"
   | "stop"
   | "x";
 
@@ -155,6 +156,14 @@ export function Icon({
         <svg {...s}>
           <rect x="8.5" y="3.5" width="7" height="11" rx="3.5" />
           <path d="M5.5 11.5a6.5 6.5 0 0 0 13 0M12 18v3.5M8.5 21.5h7" />
+        </svg>
+      );
+    case "speaker":
+      // Speaker + two arcs — voice mode TALKS BACK, which is what sets it apart from the mic.
+      return (
+        <svg {...s}>
+          <path d="M11 4.5 6.5 8.5H3.5v7h3L11 19.5z" />
+          <path d="M14.8 9.2a4 4 0 0 1 0 5.6M17.6 6.4a8 8 0 0 1 0 11.2" />
         </svg>
       );
     case "stop":

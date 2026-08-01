@@ -48,6 +48,14 @@ MATRIX: dict[str, ModelEntry] = {
     "gpt-5.6-terra": ModelEntry("GPT-5.6 Terra · OpenAI", _AGENTIC_VISION),
     "gpt-5.6-luna": ModelEntry("GPT-5.6 Luna · OpenAI", _AGENTIC_VISION),
     "gpt-5.5": ModelEntry("GPT-5.5 · OpenAI", _AGENTIC_VISION),
+    # The same GPT-5.6 Sol, billed to the user's ChatGPT subscription via the OpenWorker
+    # Companion (providers/registry.py `codex`) instead of an API key — so the id is already
+    # vouched for above; only the lane it arrives on differs. Listed so the composer offers it
+    # the moment the companion configures the provider. Other tier ids stay addable by hand
+    # until we can confirm which the Codex CLI actually serves.
+    "codex:gpt-5.6-sol": ModelEntry(
+        "GPT-5.6 Sol · ChatGPT subscription", _AGENTIC_VISION
+    ),
     # Fable 5 (2026-06-09) is GA; its Mythos 5 sibling is approved-orgs-only, so it
     # stays out of a picker meant for the public.
     "anthropic:claude-fable-5": ModelEntry(

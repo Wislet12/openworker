@@ -96,6 +96,7 @@ def test_store_runs_history(tmp_path):
     store.add_run(TaskRun(task_id=t.id, status="error", error="boom"))
     runs = store.runs(t.id)
     assert len(runs) == 2 and runs[0].status in ("ok", "error")
+    assert {run.public()["state"] for run in runs} == {"completed", "failed"}
 
 
 # -- scheduler loop ------------------------------------------------------------
@@ -333,6 +334,107 @@ async def test_manual_run_prepare_and_finalize(tmp_path, monkeypatch):
     assert out["ok"] and out["run"]["status"] == "ok"
     assert out["run"]["result_text"] == "Done — briefing ready."
     assert manager.task_store.get(task.id).run_count == 1
+
+
+async def test_jarvis_managed_manual_run_survives_without_session_client(
+    tmp_path, monkeypatch
+):
+    """Embedded Run now is server-owned: no iframe/socket is required to finish."""
+    from coworker.providers import AssistantTurn, ModelCapabilities, ProviderClient
+    from coworker.server.manager import SessionManager
+
+    class ScriptedProvider(ProviderClient):
+        def complete(self, *, model, messages, tools=None, **settings):
+            return AssistantTurn(text="Background briefing complete.", finish_reason="stop")
+
+        def capabilities(self, model):
+            return ModelCapabilities()
+
+    monkeypatch.setenv("COWORKER_STATE_DIR", str(tmp_path / "state"))
+    monkeypatch.setenv("OPENWORKER_JARVIS_MANAGED", "1")
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    manager = SessionManager(data_dir=tmp_path / "data", provider=ScriptedProvider())
+    task = manager.task_store.save(_task(workspace=str(ws), agent="cowork"))
+
+    started = await manager.start_manual_run(task.id)
+    assert started["ok"] and started["managed"] is True
+    assert started["run"]["state"] == "queued"
+    assert manager._session_clients == {}
+    managed_engine = manager._engines[started["session_id"]]
+    background_approver = managed_engine.approver
+
+    async def renderer_approver(_request):
+        raise AssertionError("active managed run adopted an iframe callback")
+
+    reopened = manager.get_engine(
+        started["session_id"],
+        workspace=str(ws),
+        agent="cowork",
+        approver=renderer_approver,
+    )
+    assert reopened is managed_engine
+    assert reopened.approver is background_approver
+    assert manager.automation_session_state(started["session_id"]) == "queued"
+
+    background = manager._automation_run_tasks[started["run_id"]]
+    await background
+
+    run = manager.task_store.find_run(started["run_id"])
+    assert run is not None and run.public()["state"] == "completed"
+    assert run.result_text == "Background briefing complete."
+    assert manager.active_automation_runs()["runs"] == []
+    record = manager.session_store.load(started["session_id"])
+    assert record is not None
+    assert any(
+        "Running automation" in str(message.get("content") or "")
+        for message in record.messages
+    )
+    assert manager.task_store.get(task.id).run_count == 1
+
+
+async def test_jarvis_managed_manual_run_can_be_stopped(tmp_path, monkeypatch):
+    import threading
+
+    from coworker.providers import AssistantTurn, ModelCapabilities, ProviderClient
+    from coworker.server.manager import SessionManager
+
+    provider_started = threading.Event()
+    release_provider = threading.Event()
+
+    class BlockingProvider(ProviderClient):
+        def complete(self, *, model, messages, tools=None, **settings):
+            provider_started.set()
+            release_provider.wait(timeout=5)
+            return AssistantTurn(text="Too late", finish_reason="stop")
+
+        def capabilities(self, model):
+            return ModelCapabilities()
+
+    monkeypatch.setenv("COWORKER_STATE_DIR", str(tmp_path / "state"))
+    monkeypatch.setenv("OPENWORKER_JARVIS_MANAGED", "1")
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    manager = SessionManager(data_dir=tmp_path / "data", provider=BlockingProvider())
+    task = manager.task_store.save(_task(workspace=str(ws), agent="cowork"))
+
+    started = await manager.start_manual_run(task.id)
+    await asyncio.to_thread(provider_started.wait, 2)
+    stopping = asyncio.create_task(
+        manager.cancel_automation_run(task.id, started["run_id"])
+    )
+    await asyncio.sleep(0.05)
+    release_provider.set()
+    response = await stopping
+    background = manager._automation_run_tasks.get(started["run_id"])
+    if background is not None:
+        await background
+
+    run = manager.task_store.find_run(started["run_id"])
+    assert response["ok"]
+    assert run is not None and run.public()["state"] == "stopped"
+    assert not manager.is_running(run.session_id)
+    assert manager.active_automation_runs()["runs"] == []
 
 
 # -- REST ----------------------------------------------------------------------

@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState, type PointerEvent } from "rea
 import {
   announceInboxUnlock,
   finalizeAutomationRun,
+  getActiveAutomationRuns,
   getArtifacts,
   getHealth,
   getRecentWorkspaces,
@@ -54,6 +55,10 @@ import { InboxView } from "./components/InboxView";
 import { ApprovalCard } from "./components/ApprovalCard";
 import { DirectoryRequestCard } from "./components/DirectoryRequestCard";
 import { PlanCard } from "./components/PlanCard";
+
+const JARVIS_EMBEDDED = Boolean(
+  (globalThis as any).__JARVIS_OPENWORKER_EMBEDDED__,
+);
 
 const newId = () =>
   (crypto as any).randomUUID ? crypto.randomUUID().slice(0, 12) : Math.random().toString(36).slice(2, 14);
@@ -170,6 +175,13 @@ export function App() {
     reasoningRef.current = value;
     setReasoningStreamState(value);
   };
+  // The finished assistant turn, handed to the composer's voice mode to speak. Filled on
+  // assistant_message and published on turn_done (the point the answer is actually complete);
+  // the nonce makes two identical replies in a row two separate spoken turns. Voice mode reads
+  // this — it never intercepts the turn itself.
+  const [voiceReply, setVoiceReply] = useState<{ text: string; nonce: number } | null>(null);
+  const replyTextRef = useRef("");
+  const replyNonceRef = useRef(0);
   const [todo, setTodo] = useState<TodoItem[]>([]);
   const [sessions, setSessions] = useState<SessionInfo[]>([]);
   const [projects, setProjects] = useState<RecentWorkspace[]>([]);
@@ -373,6 +385,40 @@ export function App() {
   // conversation (restores its folder + agent + transcript), else the most recent project
   // folder. Only a true first run (nothing to resume) falls through to the folder gate.
   const resumeLastOrGate = async () => {
+    if (JARVIS_EMBEDDED) {
+      try {
+        const [active] = await getActiveAutomationRuns();
+        if (active?.session_id) {
+          setResumedExisting(true);
+          setRunContext({
+            id: active.task_id,
+            title: active.task_title || "Automation",
+          });
+          if (active.agent) setAgent(active.agent);
+          if (active.workspace) {
+            setWorkspace(active.workspace);
+            setBranch(null);
+          }
+          setRunning(
+            active.state === "queued" ||
+              active.state === "running" ||
+              active.state === "stopping",
+          );
+          try {
+            setItems(
+              itemsFromMessages(await getSessionMessages(active.session_id)),
+            );
+          } catch {
+            setItems([]);
+          }
+          setSessionId(active.session_id);
+          setShowGate(false);
+          return;
+        }
+      } catch {
+        // Older/non-managed runtimes simply continue through normal restore.
+      }
+    }
     let loadedSessions: SessionInfo[] = [];
     try {
       loadedSessions = (await getSessions()).filter((s) => s.session_id && !s.session_id.startsWith("__"));
@@ -558,6 +604,19 @@ export function App() {
           setConnected(true);
           if (d.model) setModel(d.model);
           if (d.mode) setMode(d.mode);
+          if (typeof d.running === "boolean") setRunning(d.running);
+          if (
+            JARVIS_EMBEDDED &&
+            sessionId.startsWith("__run__") &&
+            d.running !== true
+          ) {
+            // A managed run may have completed between the initial history
+            // fetch and this reconnect. Re-read the durable transcript so the
+            // returned view never looks empty or stale.
+            getSessionMessages(sessionId)
+              .then((messages) => setItems(itemsFromMessages(messages)))
+              .catch(() => {});
+          }
           // Cowork: adopt the server-provisioned scratch dir (only when we don't already have one).
           if (d.workspace) setWorkspace((cur) => cur || d.workspace);
           break;
@@ -565,6 +624,7 @@ export function App() {
           setRunning(true);
           setStreaming("");
           setReasoningStream("");
+          replyTextRef.current = "";
           // Background-delivered turns (channel message, self-wake, durable resume) have no local
           // send(), so the triggering message isn't in `items` yet — surface it. A connector message
           // carries a structured `source` (§3.1) → render the rich card; otherwise a plain user item.
@@ -596,6 +656,7 @@ export function App() {
           // The event's reasoning is authoritative (covers background-delivered turns);
           // the local buffer is the fallback for older servers.
           const reasoning = d.reasoning || reasoningRef.current;
+          if (d.text) replyTextRef.current = d.text;
           if (d.text || reasoning)
             setItems((p) => [
               ...p,
@@ -697,6 +758,11 @@ export function App() {
           break;
         case "turn_done":
           setRunning(false);
+          // Publish the completed answer for voice mode. Always published (even empty, e.g. an
+          // interrupted or tool-only turn) so a waiting loop re-arms instead of hanging.
+          replyNonceRef.current += 1;
+          setVoiceReply({ text: replyTextRef.current, nonce: replyNonceRef.current });
+          replyTextRef.current = "";
           refreshSessions();
           // Catch-all artifact refresh: files created via shell or on a brand-new session (whose
           // record only exists after the first save) appear once the turn completes.
@@ -1070,6 +1136,13 @@ export function App() {
   const runTaskNow = async (taskId: string, title?: string) => {
     const r = await runAutomation(taskId);
     if (!r || !r.ok) return;
+    if (JARVIS_EMBEDDED && r.managed) {
+      openRunSession(r.session_id, r.workspace, r.agent, {
+        id: taskId,
+        title: title || "",
+      });
+      return;
+    }
     pendingPromptRef.current = r.prompt;
     activeRunRef.current = { taskId, runId: r.run_id, sessionId: r.session_id };
     openRunSession(r.session_id, r.workspace, r.agent, { id: taskId, title: title || "" });
@@ -1523,6 +1596,7 @@ export function App() {
               unattended={unattended}
               onUnattendedChange={agent !== "chat" ? toggleUnattended : undefined}
               prefill={composerPrefill}
+              voiceReply={voiceReply}
               resetKey={sessionId}
               placeholder={
                 agent === "code"

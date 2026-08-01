@@ -8,8 +8,10 @@ model string and builds (and caches) its client from the matching SecretStore pr
 
 Today: `openai` (the default, with an optional custom endpoint that covers Azure OpenAI's
 `/openai/v1` and any OpenAI-compliant gateway), `anthropic` (native Messages API via
-`AnthropicProvider`), `gemini` (native Google GenAI API via `GeminiProvider`), and `ollama`
-(local, OpenAI-compatible `/v1`). Bedrock/Vertex auth for Claude is future work.
+`AnthropicProvider`), `gemini` (native Google GenAI API via `GeminiProvider`), `codex` (the
+user's ChatGPT subscription, reached through the local OpenWorker Companion — a separate lane
+from `openai` precisely so neither one's credentials can reach the other's endpoint), and
+`ollama` (local, OpenAI-compatible `/v1`). Bedrock/Vertex auth for Claude is future work.
 """
 
 from __future__ import annotations
@@ -126,6 +128,24 @@ def _build_gemini(profile: dict[str, Any], secrets: Any) -> ProviderClient:
     return GeminiProvider(api_key=api_key, secrets=secrets)
 
 
+def _build_codex(profile: dict[str, Any], secrets: Any) -> ProviderClient:
+    # The OpenWorker Companion holds the user's Codex/ChatGPT OAuth session and re-serves it as
+    # an OpenAI-compatible chat-completions endpoint on loopback, so the stock OpenAI SDK client
+    # is the whole implementation. Both fields are written by the companion itself (POST
+    # /v1/providers), so an empty one means it isn't running — say that instead of "add your
+    # key". Deliberately NO env/SecretStore fallback to the OpenAI key (same rule as the compat
+    # vendors, and doubly so here): a real API key must never be sent to a loopback port, and
+    # this lane exists precisely because the user has no API key to spend.
+    base_url = ((profile or {}).get("base_url") or "").strip()
+    api_key = ((profile or {}).get("api_key") or "").strip()
+    if not base_url or not api_key:
+        raise RuntimeError(
+            "The OpenWorker Companion isn't running — start it to use your ChatGPT "
+            "subscription through the Codex CLI."
+        )
+    return OpenAIProvider(api_key=api_key, base_url=base_url)
+
+
 def _build_ollama(profile: dict[str, Any], secrets: Any) -> ProviderClient:
     # Ollama's OpenAI-compatible endpoint ignores the key but the SDK requires a non-empty
     # string, so we pass a placeholder. `base_url` comes from the stored profile (or the default).
@@ -217,6 +237,36 @@ DESCRIPTORS: list[ProviderDescriptor] = [
         build=_build_openai,
         recommended_model="gpt-5.6-sol",
         env_key="OPENAI_API_KEY",
+    ),
+    # The same OpenAI models, paid for by the user's ChatGPT subscription instead of an API
+    # key: the OpenWorker Companion signs in with the Codex CLI's OAuth session and re-serves
+    # it as an OpenAI-compatible endpoint on loopback. A SEPARATE provider rather than an
+    # `openai` endpoint override, so configuring it can never disturb (or borrow) the API-key
+    # lane — both stay usable at once, addressed by their own `provider:` prefix. No env_key:
+    # the companion writes the profile itself, there is nothing for a shell to supply.
+    ProviderDescriptor(
+        name="codex",
+        title="Codex (ChatGPT subscription)",
+        needs_key=True,
+        fields=[
+            ProviderField(
+                "base_url",
+                "Companion endpoint",
+                placeholder="http://127.0.0.1:8788/v1",
+                help="Filled in automatically while the OpenWorker Companion is running — it "
+                "listens on loopback, on a port chosen at startup. Nothing to type by hand.",
+            ),
+            ProviderField(
+                "api_key",
+                "Companion token",
+                secret=True,
+                help="Filled in automatically by the companion. This is a local loopback token, "
+                "NOT an OpenAI API key — it is only ever sent to 127.0.0.1.",
+            ),
+        ],
+        build=_build_codex,
+        recommended_model="gpt-5.6-sol",
+        blurb="Uses your ChatGPT subscription through the local Codex CLI — no OpenAI API key involved.",
     ),
     ProviderDescriptor(
         name="anthropic",
@@ -416,6 +466,18 @@ def verify_provider_key(
         elif name == "ollama":
             base = _normalize_ollama_url(base_url)
             resp = httpx.get(base.rstrip("/") + "/models", timeout=timeout)
+        elif name == "codex":
+            # Loopback only. Without the companion's endpoint there is nothing to test, and the
+            # generic branch below would fall back to api.openai.com — sending a local companion
+            # token to OpenAI. Fail closed instead.
+            base = (base_url or "").strip().rstrip("/")
+            if not base:
+                return {"ok": False, "error": "The OpenWorker Companion isn't running."}
+            resp = httpx.get(
+                base + "/models",
+                headers={"Authorization": f"Bearer {key}"},
+                timeout=timeout,
+            )
         else:  # openai + any OpenAI-compatible endpoint (Azure, OpenRouter, vendors, vLLM…)
             default_base = next(
                 (f.default for f in d.fields if f.key == "base_url" and f.default), ""

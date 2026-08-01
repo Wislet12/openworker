@@ -469,6 +469,12 @@ button.btn.danger { color: var(--accent); }
   from { transform: scaleY(.32); opacity: .55; }
   to { transform: scaleY(1); opacity: 1; }
 }
+/* Voice mode running: the composer's "Voice" chip goes accent so the app never LOOKS idle while
+   the microphone is open (§37 rev — hands-free has no held button to give that away). */
+.pill.chip.voice-mode-on,
+.pill.chip.voice-mode-on:hover {
+  color: var(--accent); border-color: var(--accent); background: var(--accent-soft);
+}
 /* Quiet text trigger — the send button stays the composer's only loud element. inline-flex keeps
    the chevron glued to the label (the old inline pill let it wrap onto its own line). */
 .pill {
@@ -938,7 +944,10 @@ button.btn.sm.danger-btn:hover { border-color: var(--danger); }
 .sched-edit-instr { min-height: 96px; }
 .sched-run { border-bottom: 1px solid var(--line); }
 .sched-run-row { display: flex; align-items: center; justify-content: space-between; font-size: 13px; padding: 8px 2px; cursor: pointer; color: var(--muted); }
-.run-ok { color: var(--ok); } .run-error { color: var(--accent); } .run-running { color: var(--muted); }
+.run-ok, .run-completed { color: var(--ok); }
+.run-error, .run-failed { color: var(--danger); }
+.run-queued, .run-running, .run-stopping { color: var(--accent); }
+.run-stopped { color: var(--muted); }
 /* UX-023: marks runs newer than the seen mark captured when the detail opened. */
 .run-new-pill {
   display: inline-block; margin-right: 8px; padding: 0 6px; border-radius: 999px;
@@ -949,6 +958,8 @@ button.btn.sm.danger-btn:hover { border-color: var(--danger); }
 .sched-run.open:hover { border-color: var(--line-strong); background: var(--paper); }
 .sched-run.open .sched-run-row { cursor: pointer; }
 .sched-run-go { color: var(--accent); font-size: 12.5px; font-weight: 500; }
+.sched-run-actions { display: inline-flex; align-items: center; gap: 10px; }
+.sched-run-stop { padding: 3px 9px; min-height: 26px; }
 .sched-run-peek { font-size: 12.5px; color: var(--muted); line-height: 1.45; max-height: 2.9em; overflow: hidden; margin-top: 2px; }
 
 /* Desktop boot splash — shown while the Tauri sidecar server comes up. */

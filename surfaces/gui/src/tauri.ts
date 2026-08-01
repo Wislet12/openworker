@@ -50,6 +50,32 @@ const invokeStrict = async <T>(cmd: string, args?: Record<string, unknown>): Pro
   return (await tauri.core.invoke(cmd, args)) as T;
 };
 
+/** The running shell has no such command (an older build, or the browser). Distinct from the
+ * command existing and FAILING — callers fall back for this, and surface the message for that. */
+export class ShellCommandMissing extends Error {}
+
+/** Like `invokeStrict`, but tells "this shell is too old" apart from a real error so a caller can
+ * fall back to another route instead of showing the user a Tauri internals message. */
+const invokeOptional = async <T>(cmd: string, args?: Record<string, unknown>): Promise<T> => {
+  const tauri = (globalThis as any).__TAURI__;
+  if (!tauri?.core?.invoke) throw new ShellCommandMissing(`${cmd} is unavailable outside the desktop app.`);
+  try {
+    return (await tauri.core.invoke(cmd, args)) as T;
+  } catch (error) {
+    const message = String((error as any)?.message ?? error ?? "");
+    // Tauri's rejection for an unregistered command names it: "Command <cmd> not found". Match
+    // on the NAME too, so a command that exists and fails with a message merely containing
+    // "not found" isn't mistaken for an old shell (which would silently take a worse route).
+    const lower = message.toLowerCase();
+    const missing =
+      (lower.includes(cmd.toLowerCase()) &&
+        (lower.includes("not found") || lower.includes("not allowed"))) ||
+      lower.includes("unknown command");
+    if (missing) throw new ShellCommandMissing(message);
+    throw new Error(message || `${cmd} failed.`);
+  }
+};
+
 /** Open the native macOS folder picker (Tauri only). Returns the chosen path, or null. */
 export async function pickFolder(): Promise<string | null> {
   const path = await invoke<string>("pick_folder");
@@ -91,6 +117,59 @@ export const cancelDictationModelDownload = () => invokeStrict<void>("cancel_dic
 export const verifyDictationModel = () => invokeStrict<DictationStatus>("verify_dictation_model");
 export const markDictationTestPassed = () => invokeStrict<DictationStatus>("mark_dictation_test_passed");
 export const deleteDictationModel = () => invokeStrict<DictationStatus>("delete_dictation_model");
+
+// --- OpenWorker Companion (loopback sidecar: speech, Codex lane, Composio) ---------
+// The shell starts and owns it. These commands may not exist in the running shell at all —
+// `invoke` swallows that and returns null, which every caller reads as "no companion"
+// (see companion.ts). Never assume it is there.
+
+export type CompanionStatus = {
+  running: boolean;
+  /** Null until it has bound a port. */
+  port: number | null;
+  features?: { speech?: boolean; codex?: boolean; composio?: boolean } & Record<string, unknown>;
+  /** Bearer token for the loopback API. The shell deliberately omits it today (it would be
+   * readable by any page in the webview), which is exactly why the GUI probes and reports
+   * "can't sign in" rather than starting a voice conversation that would 401. Supported here so
+   * it works the moment the shell does hand it over. */
+  token?: string | null;
+  last_error?: string | null;
+  log_path?: string;
+  node_path?: string | null;
+  script_path?: string | null;
+  candidates_tried?: string[];
+};
+
+export const getCompanionStatus = () => invoke<CompanionStatus>("get_companion_status");
+
+/** Re-resolve and restart the sidecar — what to call after installing Node or a voice, which
+ * changes `features` without anything else in the app noticing. */
+export const restartCompanion = () => invokeStrict<CompanionStatus>("restart_companion");
+
+// The shell PROXIES the Companion's speech API so its bearer token never has to reach the
+// webview (where any page could invoke a command that returns it). These are the preferred
+// route; `ShellCommandMissing` means an older shell, and companion.ts falls back to talking to
+// the loopback port directly. Companion error bodies come through verbatim, so the user still
+// reads "No speech backend on this device." rather than a status code.
+
+/** Installed system voices, in the Companion's own order. */
+export const companionVoiceList = () => invokeOptional<string[]>("companion_voices");
+
+/** Synthesize `text`; resolves to wav bytes in whatever shape the shell serializes them
+ * (byte array, typed array, or base64) — companion.ts normalizes. */
+export const companionSpeak = (text: string, voice?: string) =>
+  invokeOptional<unknown>("companion_speech", { text, voice: voice || null });
+
+/** The shell emits this after a restart. No-op when the shell has no event bus. */
+export async function listenCompanionStatus(
+  handler: (status: CompanionStatus) => void,
+): Promise<() => void> {
+  const listen = (globalThis as any).__TAURI__?.event?.listen;
+  if (!listen) return () => {};
+  return (await listen("companion-status", (event: { payload: CompanionStatus }) => {
+    handler(event.payload);
+  })) as () => void;
+}
 
 export async function listenDictationDownloadProgress(
   handler: (progress: DictationDownloadProgress) => void,

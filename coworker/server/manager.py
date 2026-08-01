@@ -177,6 +177,14 @@ class SessionManager:
         self.scheduler = Scheduler(
             self.task_store, self._run_scheduled_task, extra_tick=self.resume_due_wakes
         )
+        # The JARVIS-managed embedded runtime keeps automation execution in this
+        # always-on server process. The standalone desktop app deliberately
+        # retains its upstream live-view-driven Run now behavior.
+        self.jarvis_managed = os.environ.get("OPENWORKER_JARVIS_MANAGED") == "1"
+        self._automation_run_tasks: dict[str, asyncio.Task] = {}
+        self._automation_run_stop_requests: set[str] = set()
+        if self.jarvis_managed:
+            self._recover_incomplete_automation_runs()
         # Personas: registry + lifecycle state under this manager's data dir. Installed as the
         # process singleton so agents.get_agent resolves persona ids (incl. third-party) here.
         self.personas = PersonaRegistry(state_path=base / "personas.json")
@@ -306,14 +314,32 @@ class SessionManager:
     ) -> Optional[TurnEngine]:
         engine = self._engines.get(session_id)
         if engine is not None:
-            if approver is not None:
-                engine.approver = approver
-            if directory_requester is not None:
-                engine.directory_requester = directory_requester
-            if plan_approver is not None:
-                engine.plan_approver = plan_approver
-            if question_asker is not None:
-                engine.question_asker = question_asker
+            # A managed JARVIS automation belongs to the always-on embedded
+            # server, not to whichever iframe happens to be mounted. Keep its
+            # Inbox-backed callbacks while it is active so closing the view
+            # cannot strand a permission, directory, plan, or question prompt
+            # on a websocket that no longer exists. Once the run is terminal,
+            # reopening the session may adopt the normal live-view callbacks.
+            background_owned = self.jarvis_managed and (
+                self.automation_session_state(session_id)
+                in {"queued", "running", "stopping"}
+            )
+            if not background_owned:
+                if approver is not None:
+                    engine.approver = approver
+                if directory_requester is not None:
+                    engine.directory_requester = directory_requester
+                if plan_approver is not None:
+                    engine.plan_approver = plan_approver
+                if question_asker is not None:
+                    engine.question_asker = question_asker
+            # A cached engine's registry was frozen at build time. Merge freshly
+            # prepared MCP callables in so a session that predates a server's
+            # registration — or one first built by a background path (self-wake,
+            # inbound message, durable resume, automation run) — still reaches it.
+            # Registration is by name, so this refreshes rather than duplicates.
+            if extra_tools:
+                engine.registry.register_all(extra_tools)
             return engine
 
         record = self.session_store.load(session_id)
@@ -779,7 +805,9 @@ class SessionManager:
     async def _durable_resume(self, item) -> None:
         if not getattr(item, "tool_call_id", None):
             return  # nothing to reconstruct (legacy item) — best-effort: leave it
-        engine = self.get_engine(item.session_id)
+        engine = self.get_engine(
+            item.session_id, extra_tools=await self.session_mcp_tools(item.session_id)
+        )
         if engine is None or not hasattr(engine, "resume"):
             return
         self.mark_running(item.session_id)
@@ -796,11 +824,12 @@ class SessionManager:
     ) -> list[Any]:
         """Connect enabled MCP servers (global + workspace) and return their tool callables.
 
-        Called from the async WS handler before `get_engine`; no-op if the engine is already
-        built (its MCP tools are attached). Servers that fail to connect are skipped.
+        Called from the async WS handler before `get_engine`. It runs for a cached engine
+        too: a server registered after that engine was built (JARVIS publishes the Composio
+        lanes once its runtime is ready, which can land after a session is already open)
+        would otherwise never reach the model, and `get_engine` merges what comes back.
+        Servers that fail to connect are skipped.
         """
-        if session_id in self._engines:
-            return []
         from ..connectors.descriptors import get_descriptor
         from ..connectors.tool_defs import (
             approval_for_tool,
@@ -875,6 +904,24 @@ class SessionManager:
                     )
             out.extend(callables)
         return out
+
+    async def session_mcp_tools(
+        self, session_id: str, *, workspace: Optional[str] = None, agent: str = "code"
+    ) -> list[Any]:
+        """`prepare_mcp_tools` for a background path (self-wake, inbound message,
+        durable resume, scheduled run). Those engines used to be built with no MCP
+        tools at all and then cached, which silently made the session tool-less for
+        every later turn — including the one the user opens in the UI. MCP must
+        never be the reason one of those turns fails, so this never raises."""
+        try:
+            return await self.prepare_mcp_tools(
+                session_id, workspace=workspace, agent=agent
+            )
+        except Exception:
+            logger.info(
+                "mcp tools unavailable for background session %s", session_id, exc_info=True
+            )
+            return []
 
     def list_mcp(self) -> list[dict[str, Any]]:
         """Servers from the global config + connection status (does not connect)."""
@@ -2227,6 +2274,18 @@ class SessionManager:
 
     async def aclose(self) -> None:
         await self.scheduler.stop()
+        for run_id, task in list(self._automation_run_tasks.items()):
+            self._automation_run_stop_requests.add(run_id)
+            run = self.task_store.find_run(run_id)
+            engine = self._engines.get(run.session_id) if run is not None else None
+            if engine is not None:
+                engine.request_interrupt()
+            task.cancel()
+        if self._automation_run_tasks:
+            await asyncio.gather(
+                *list(self._automation_run_tasks.values()), return_exceptions=True
+            )
+        self._automation_run_tasks.clear()
         await self.stop_gateway()
         await self.mcp.aclose()
         self.audit_store.close()
@@ -2357,12 +2416,19 @@ class SessionManager:
         for tool in task.name_allowed_tools():
             engine.permissions.allow_tool_for_session(tool)
 
-    def _build_task_engine(self, task, *, session_id: str) -> TurnEngine:
+    def _build_task_engine(
+        self, task, *, session_id: str, extra_tools: Optional[list[Any]] = None
+    ) -> TurnEngine:
         ag = get_agent(task.agent)
         Path(task.workspace).mkdir(parents=True, exist_ok=True)
         engine = build_engine(
             agent=ag,
             workspace=task.workspace,
+            # A scheduled run is a real session the user can reopen and continue,
+            # so it gets the same MCP surface a live session does. Without this,
+            # "check my calendar every morning" runs tool-less and then poisons
+            # the cached engine for the follow-up turn.
+            extra_tools=extra_tools,
             model=task.model or self.model,
             mode=Mode.INTERACTIVE,
             approver=self._scheduled_approver(task, session_id),
@@ -2493,7 +2559,9 @@ class SessionManager:
             if engine is not None:
                 engine.queue_steering(message, source)
             return
-        engine = self.get_engine(session_id)
+        engine = self.get_engine(
+            session_id, extra_tools=await self.session_mcp_tools(session_id)
+        )
         if engine is None:
             return
         self.mark_running(session_id)
@@ -2655,7 +2723,12 @@ class SessionManager:
         who = src.user_name or src.user_id or "?"
         chan = f"#{src.chat_name}" if src.chat_name else src.chat_id
         sid = uuid.uuid4().hex
-        engine = self.get_engine(sid, agent=self.personas.default_id())
+        persona = self.personas.default_id()
+        engine = self.get_engine(
+            sid,
+            agent=persona,
+            extra_tools=await self.session_mcp_tools(sid, agent=persona),
+        )
         if engine is None:
             self.unrouted.record(
                 src.target, who, event.text, reason="could not spawn mention session"
@@ -2712,20 +2785,81 @@ class SessionManager:
             f"⏰ Wake — the timer you set has fired{note}. Continue where you left off."
         )
 
-    async def _run_scheduled_task(self, task, trigger: str) -> TaskRun:
-        run = TaskRun(
-            task_id=task.id, trigger=trigger
-        )  # __post_init__ sets run.session_id
-        self.task_store.add_run(run)  # mark "running"
-        # UX-026: tell every open app window a SCHEDULED run just started (the 5s
-        # top-right toast). Manual runs never come through here — the user is
-        # already watching those live.
+    @staticmethod
+    def _automation_opening(task, manual: bool) -> str:
+        if manual:
+            return (
+                f"⏰ Running automation '{task.title}' now. Carry out these instructions "
+                "immediately and produce the result. The schedule already exists — do not create "
+                f"or modify any scheduled tasks.\n\n{task.instructions}"
+            )
+        return (
+            f"⏰ Scheduled run — {task.title}\n\n"
+            "This automation is due now: carry out the task below immediately and produce the "
+            "result. The schedule already exists — do not create or modify any scheduled tasks.\n\n"
+            f"{task.instructions}"
+        )
+
+    def _recover_incomplete_automation_runs(self) -> None:
+        """Close stale managed runs after a prior server exit.
+
+        A JARVIS navigation never reaches this path because the managed server
+        stays alive. A real server shutdown does, and an orphaned ``running``
+        row must not be presented as live work forever on the next launch.
+        """
+        for task in self.task_store.list():
+            recovered = False
+            for run in self.task_store.runs(task.id):
+                if run.status not in {"queued", "running", "stopping"}:
+                    continue
+                run.status = "stopped"
+                run.finished_at = run.finished_at or _epoch()
+                run.error = run.error or "OpenWorker stopped before this run finished."
+                self.task_store.add_run(run)
+                recovered = True
+            if recovered:
+                latest = self.task_store.runs(task.id, limit=1)
+                if latest:
+                    task.last_run = latest[0].finished_at or latest[0].started_at
+                    task.last_status = latest[0].status
+                    self.task_store.save(task)
+
+    async def _execute_automation_run(
+        self,
+        task,
+        run: TaskRun,
+        *,
+        trigger: str,
+        notify_on_completion: bool,
+        manual: bool = False,
+        engine: Optional[TurnEngine] = None,
+    ) -> TaskRun:
+        """Execute one automation entirely inside the persistent server runtime."""
+        interrupted = False
+        failure = ""
+        checkpoints = {
+            "turn_start",
+            "permission_required",
+            "directory_requested",
+            "plan_proposed",
+            "iteration_end",
+        }
+        if run.run_id in self._automation_run_stop_requests:
+            run.status = "stopped"
+            run.finished_at = _epoch()
+            self.task_store.add_run(run)
+            self._automation_run_stop_requests.discard(run.run_id)
+            return run
+
+        run.status = "running"
+        self.task_store.add_run(run)
         await self.broadcast_event(
             {
                 "type": "automation_run_started",
                 "data": {
                     "task_id": task.id,
                     "task_title": task.title,
+                    "run_id": run.run_id,
                     "session_id": run.session_id,
                     "workspace": task.workspace,
                     "agent": task.agent,
@@ -2733,43 +2867,96 @@ class SessionManager:
                 },
             }
         )
-        # Each run is a real, persisted conversation thread: it runs the instructions under its
-        # own session id, then saves the transcript. The user can reopen that session and ask a
-        # follow-up — the scheduled agent is no longer fire-and-forget.
-        engine = self._build_task_engine(task, session_id=run.session_id)
-        # Register the live engine up-front: a parked approval persists the session
-        # mid-run (durable suspend), and resolving from the Inbox must find this engine.
-        self._engines[run.session_id] = engine
-        # The first turn is the task itself. The framing matters: instructions often restate the
-        # schedule ("every day at 5:32pm…"), so make explicit that the schedule already fired and
-        # the job now is to execute, not to (re)schedule.
-        opening = (
-            f"⏰ Scheduled run — {task.title}\n\n"
-            "This automation is due now: carry out the task below immediately and produce the "
-            "result. The schedule already exists — do not create or modify any scheduled tasks.\n\n"
-            f"{task.instructions}"
-        )
         try:
-            async for _event in engine.run(opening):
-                pass
+            if engine is None:
+                engine = self._build_task_engine(
+                    task,
+                    session_id=run.session_id,
+                    extra_tools=await self.session_mcp_tools(
+                        run.session_id, workspace=task.workspace, agent=task.agent
+                    ),
+                )
+            # Register before the first model call. Reopened views, Inbox
+            # approvals, and explicit Stop all resolve against this live engine.
+            self._engines[run.session_id] = engine
+            self.mark_running(run.session_id)
+            if run.run_id in self._automation_run_stop_requests:
+                engine.request_interrupt()
+            async for event in engine.run(self._automation_opening(task, manual)):
+                kind = event.type.value
+                await self.broadcast_session(
+                    run.session_id, {"type": kind, "data": event.data}
+                )
+                if kind in checkpoints:
+                    self.save(run.session_id, engine)
+                if kind == "interrupted":
+                    interrupted = True
+                elif kind == "error":
+                    failure = str((event.data or {}).get("error") or "Automation failed")
+                if run.run_id in self._automation_run_stop_requests:
+                    engine.request_interrupt()
+
             run.result_text = _last_assistant_text(engine.messages)
             run.artifacts = _recent_files(task.workspace, since=run.started_at)
-            run.status = "ok"
-            if task.notify_on_completion:
-                await self._notify_task_done(task, run)
+            if interrupted or run.run_id in self._automation_run_stop_requests:
+                run.status = "stopped"
+                run.error = run.error or "Stopped by the user."
+            elif failure:
+                run.status = "error"
+                run.error = failure
+            else:
+                run.status = "ok"
+                if notify_on_completion and task.notify_on_completion:
+                    await self._notify_task_done(task, run)
+        except asyncio.CancelledError:
+            run.status = "stopped"
+            run.error = run.error or "OpenWorker stopped before this run finished."
+            raise
         except Exception as exc:
             run.status, run.error = "error", str(exc)
         finally:
-            run.finished_at = _epoch()
-            # Persist the run as a continuable session + keep the live engine for an immediate
-            # follow-up; record the run (now carrying its session_id).
+            run.finished_at = run.finished_at or _epoch()
             try:
-                self.save(run.session_id, engine)
-                self._engines[run.session_id] = engine
+                if engine is not None:
+                    self.save(run.session_id, engine)
+                    self._engines[run.session_id] = engine
             except Exception:
                 pass
             self.task_store.add_run(run)
+            self.mark_idle(run.session_id)
+            await self.broadcast_session(
+                run.session_id,
+                {
+                    "type": "turn_done",
+                    "data": {"run_id": run.run_id, "state": run.public()["state"]},
+                },
+            )
+            await self.broadcast_event(
+                {
+                    "type": "automation_run_updated",
+                    "data": {
+                        "task_id": task.id,
+                        "task_title": task.title,
+                        "run_id": run.run_id,
+                        "session_id": run.session_id,
+                        "state": run.public()["state"],
+                        "trigger": trigger,
+                    },
+                }
+            )
+            self._automation_run_stop_requests.discard(run.run_id)
         return run
+
+    async def _run_scheduled_task(self, task, trigger: str) -> TaskRun:
+        run = TaskRun(task_id=task.id, trigger=trigger)
+        self.task_store.add_run(run)
+        return await self._execute_automation_run(
+            task,
+            run,
+            trigger=trigger,
+            notify_on_completion=True,
+            manual=False,
+        )
 
     async def _notify_task_done(self, task, run: TaskRun) -> None:
         summary = (run.result_text or "").strip()[:280]
@@ -2837,7 +3024,7 @@ class SessionManager:
             return {"error": "not found"}
         return {
             "task": task.public(),
-            "runs": [r.to_dict() for r in self.task_store.runs(task_id)],
+            "runs": [r.public() for r in self.task_store.runs(task_id)],
         }
 
     def create_automation(self, payload: dict[str, Any]) -> dict[str, Any]:
@@ -2922,6 +3109,135 @@ class SessionManager:
     def delete_automation(self, task_id: str) -> dict[str, Any]:
         return {"ok": self.task_store.delete(task_id), "id": task_id}
 
+    def active_automation_runs(self) -> dict[str, Any]:
+        runs: list[dict[str, Any]] = []
+        for task in self.task_store.list():
+            for run in self.task_store.runs(task.id):
+                if run.status not in {"queued", "running", "stopping"}:
+                    continue
+                runs.append(
+                    {
+                        **run.public(),
+                        "task_title": task.title,
+                        "workspace": task.workspace,
+                        "agent": task.agent,
+                    }
+                )
+        runs.sort(key=lambda item: float(item.get("started_at") or 0), reverse=True)
+        return {"runs": runs}
+
+    def automation_session_state(self, session_id: str) -> Optional[str]:
+        """Reader-facing lifecycle state for an automation run session."""
+        if not session_id.startswith("__run__"):
+            return None
+        run = self.task_store.find_run(session_id[len("__run__") :])
+        return run.public()["state"] if run is not None else None
+
+    async def _run_manual_task(
+        self, task, run: TaskRun, engine: TurnEngine
+    ) -> TaskRun:
+        result = await self._execute_automation_run(
+            task,
+            run,
+            trigger="manual",
+            notify_on_completion=False,
+            manual=True,
+            engine=engine,
+        )
+        fresh = self.task_store.get(task.id)
+        if fresh is not None:
+            fresh.run_count += 1
+            fresh.last_run = result.finished_at or result.started_at
+            fresh.last_status = result.status
+            self.task_store.save(fresh)
+        return result
+
+    async def start_manual_run(self, task_id: str) -> dict[str, Any]:
+        """Start a Run now job under server ownership and return immediately."""
+        task = self.task_store.get(task_id)
+        if task is None:
+            return {"ok": False, "error": "not found"}
+        Path(task.workspace).mkdir(parents=True, exist_ok=True)
+        run = TaskRun(task_id=task.id, trigger="manual", status="queued")
+        self.task_store.add_run(run)
+        try:
+            # Build and register the task-scoped engine before returning the
+            # session id. The embedded iframe may reconnect immediately; this
+            # guarantees it resolves the exact engine the server-owned run will
+            # execute instead of racing to create a second generic engine.
+            engine = self._build_task_engine(
+                task,
+                session_id=run.session_id,
+                extra_tools=await self.session_mcp_tools(
+                    run.session_id, workspace=task.workspace, agent=task.agent
+                ),
+            )
+            self._engines[run.session_id] = engine
+        except Exception as exc:
+            run.status = "error"
+            run.error = str(exc)
+            run.finished_at = _epoch()
+            self.task_store.add_run(run)
+            return {"ok": False, "error": str(exc), "run": run.public()}
+
+        background = asyncio.create_task(self._run_manual_task(task, run, engine))
+        self._automation_run_tasks[run.run_id] = background
+
+        def _finished(completed: asyncio.Task) -> None:
+            self._automation_run_tasks.pop(run.run_id, None)
+            if completed.cancelled():
+                return
+            try:
+                completed.result()
+            except Exception:
+                logger.exception("managed manual automation %s failed", run.run_id)
+
+        background.add_done_callback(_finished)
+        return {
+            "ok": True,
+            "run_id": run.run_id,
+            "session_id": run.session_id,
+            "workspace": task.workspace,
+            "agent": task.agent,
+            # Kept for clients connected to an older server contract. Embedded
+            # JARVIS never sends it: the managed server already owns execution.
+            "prompt": self._automation_opening(task, True),
+            "run": run.public(),
+            "managed": True,
+        }
+
+    async def cancel_automation_run(
+        self, task_id: str, run_id: str
+    ) -> dict[str, Any]:
+        run = self.task_store.find_run(run_id)
+        if run is None or run.task_id != task_id:
+            return {"ok": False, "error": "not found"}
+        if run.status in {"ok", "error", "skipped", "stopped"}:
+            return {"ok": True, "run": run.public()}
+
+        self._automation_run_stop_requests.add(run_id)
+        run.status = "stopping"
+        self.task_store.add_run(run)
+        engine = self._engines.get(run.session_id)
+        if engine is not None:
+            engine.request_interrupt()
+        await self.broadcast_session(
+            run.session_id,
+            {
+                "type": "automation_stopping",
+                "data": {"run_id": run_id, "state": "stopping"},
+            },
+        )
+
+        background = self._automation_run_tasks.get(run_id)
+        if background is not None:
+            try:
+                await asyncio.wait_for(asyncio.shield(background), timeout=2.0)
+            except (asyncio.TimeoutError, asyncio.CancelledError):
+                pass
+        latest = self.task_store.find_run(run_id) or run
+        return {"ok": True, "run": latest.public()}
+
     def prepare_manual_run(self, task_id: str) -> dict[str, Any]:
         """Create a 'running' manual run and return its session, so the GUI can open it and
         drive the task LIVE over the normal session WS (you watch the agent + follow up). The
@@ -2959,6 +3275,10 @@ class SessionManager:
         task = self.task_store.get(task_id)
         if run is None or task is None:
             return {"ok": False, "error": "not found"}
+        if self.jarvis_managed and run.status in {"queued", "running", "stopping"}:
+            # A stale embedded renderer must never claim completion for work the
+            # persistent runtime still owns.
+            return {"ok": True, "run": run.public()}
         if run.status == "running":
             record = self.session_store.load(run.session_id)
             run.result_text = _last_assistant_text(record.messages) if record else None
@@ -2969,7 +3289,7 @@ class SessionManager:
             task.last_run, task.last_status = run.finished_at, "ok"
             task.run_count += 1
             self.task_store.save(task)
-        return {"ok": True, "run": run.to_dict()}
+        return {"ok": True, "run": run.public()}
 
     def save(self, session_id: str, engine: TurnEngine) -> None:
         executor = getattr(engine, "executor", None)
